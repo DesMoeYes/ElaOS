@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Zeigt das ElaOS-Mondlogo (gelber Mond, lila Schrift) auf der Konsole
+Y=$'\033[1;33m'; P=$'\033[1;35m'; L=$'\033[0;35m'; N=$'\033[0m'
+cat <<EOF
+
+${Y}      _.._${N}
+${Y}    .' .-'\`${N}        ${P}E l a O S${N}
+${Y}   /  /${N}            ${L}Dein Mond fuer Steam${N}
+${Y}   |  |${N}
+${Y}   \\  '.___.;${N}
+${Y}    '._  _.'${N}
+${Y}       \`\`${N}
+
+EOF

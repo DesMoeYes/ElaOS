@@ -1,0 +1,250 @@
+#!/usr/bin/env bash
+# ElaOS Steam-Session: startet Steam (Big Picture) direkt in gamescope.
+#  - stuerzt Steam ab, wird es automatisch neu gestartet
+#  - in Steams Bibliothek liegen ElaOS-Verknuepfungen: Dateien, App-Store, ElaOS Einstellungen, Terminal
+#  - beendest du Steam regulaer (Steam -> Power -> Steam beenden), erscheint das ElaOS-Textmenue
+#  - Steam Play ist fuer ALLE Spiele vorkonfiguriert (Windows-Spiele laufen ueber Proton)
+#  - Steam liegt dauerhaft in ~/.local/share/Steam: Updates werden nur geladen, wenn Valve eine neue
+#    Version veroeffentlicht - nicht bei jedem Start.
+set -u
+
+# shellcheck disable=SC1091
+. /usr/local/lib/elaos/common.sh
+
+export SDL_VIDEO_MINIMIZE_ON_FOCUS_LOSS=0
+export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP=1
+XKB_DEFAULT_LAYOUT="$(keyboard_layout)"
+export XKB_DEFAULT_LAYOUT
+
+STEAM_DIR="$HOME/.local/share/Steam"
+
+pause() { read -rp "   Enter zum Fortfahren..." _; }
+
+# --- Steam Play fuer alle Spiele (nur beim allerersten Start, ueberschreibt nichts) ---
+ensure_steam_play() {
+  local cfg="$STEAM_DIR/config/config.vdf"
+  [[ -e "$cfg" ]] && return 0
+  mkdir -p "$(dirname "$cfg")"
+  cat > "$cfg" <<'EOF'
+"InstallConfigStore"
+{
+    "Software"
+    {
+        "Valve"
+        {
+            "Steam"
+            {
+                "CompatToolMapping"
+                {
+                    "0"
+                    {
+                        "name"      "proton_experimental"
+                        "config"        ""
+                        "priority"      "75"
+                    }
+                }
+            }
+        }
+    }
+}
+EOF
+}
+
+# --- Flathub (App-Store) einmalig einrichten, im Hintergrund ----------------------------
+ensure_flathub() {
+  command -v flatpak >/dev/null 2>&1 || return 0
+  [[ -e "$ELAOS_CONF/flathub-done" ]] && return 0
+  (
+    for _ in 1 2 3 4 5 6 7 8; do
+      if flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo >/dev/null 2>&1; then
+        touch "$ELAOS_CONF/flathub-done"
+        exit 0
+      fi
+      sleep 30
+    done
+  ) >/dev/null 2>&1 &
+}
+
+# --- Flatpak-Apps hoechstens einmal am Tag im Hintergrund aktualisieren ---------------
+flatpak_update_daily() {
+  command -v flatpak >/dev/null 2>&1 || return 0
+  [[ -e "$ELAOS_CONF/flathub-done" ]] || return 0
+  local m="$ELAOS_CONF/flatpak-update"
+  if [[ -e "$m" && -z "$(find "$m" -mmin +1440 2>/dev/null)" ]]; then return 0; fi
+  ( touch "$m"; flatpak update --user -y --noninteractive >/dev/null 2>&1 ) >/dev/null 2>&1 &
+}
+
+# --- Beim ersten Steam-Login: Verknuepfungen anlegen (Steam muss dazu einmal neu starten) -
+shortcuts_watcher() {
+  local f
+  while sleep 15; do
+    for f in "$STEAM_DIR"/userdata/[1-9]*/config/localconfig.vdf; do
+      if [[ -e "$f" ]]; then
+        sleep 45
+        touch "$ELAOS_CONF/restart"
+        steam -shutdown >/dev/null 2>&1
+        return 0
+      fi
+    done
+  done
+}
+
+ensure_network() {
+  command -v nm-online >/dev/null 2>&1 || return 0
+  if ! nm-online -q -t 10; then
+    echo
+    echo "Keine Internetverbindung gefunden (Steam braucht beim ersten Start Internet)."
+    read -rp "Netzwerk/WLAN jetzt einrichten? [J/n] " a
+    [[ "${a,,}" == n* ]] || nmtui
+  fi
+}
+
+launch_steam() {
+  build_gamescope_args
+  local flags=(-gamepadui)
+  if [[ "$(conf_get STEAM_QUICK off)" == "on" && -d "$STEAM_DIR/ubuntu12_32" ]]; then
+    flags+=(-noverifyfiles -nobootstrapupdate)
+  fi
+  if prime_enabled; then
+    gamescope "${GS_ARGS[@]}" -- env __NV_PRIME_RENDER_OFFLOAD=1 __VK_LAYER_NV_optimus=NVIDIA_only \
+      __GLX_VENDOR_LIBRARY_NAME=nvidia steam "${flags[@]}"
+  else
+    gamescope "${GS_ARGS[@]}" -- steam "${flags[@]}"
+  fi
+}
+
+# --- Textmenue (nach dem Beenden von Steam) -------------------------------------------
+settings() {
+  while true; do
+    clear
+    elaos-banner 2>/dev/null || echo "   ElaOS"
+    echo "    Einstellungen (Textmodus)"
+    echo "    Die grafischen Einstellungen findest du in Steams Bibliothek: 'ElaOS Einstellungen'."
+    echo
+    echo "     1) Systeminformationen"
+    echo "     2) Netzwerk / WLAN"
+    echo "     3) System jetzt aktualisieren"
+    echo "     4) Anzeige auf Standard zuruecksetzen"
+    if command -v prime-run >/dev/null 2>&1; then
+      echo "     5) Spiele auf NVIDIA-Grafik: $(prime_enabled && echo AN || echo AUS)"
+    fi
+    echo "     0) Zurueck"
+    echo
+    read -rp "   Auswahl [1]: " c
+    case "${c:-1}" in
+      1) elaos-sysinfo ;;
+      2) nmtui ;;
+      3) elaos-helper update ; pause ;;
+      4) conf_reset_display ; echo "   Anzeige-Einstellungen zurueckgesetzt." ; pause ;;
+      5) if command -v prime-run >/dev/null 2>&1; then
+           if prime_enabled; then conf_set PRIME off; else conf_set PRIME on; fi
+         fi ;;
+      0) return 0 ;;
+    esac
+  done
+}
+
+menu() {
+  while true; do
+    clear
+    elaos-banner 2>/dev/null || echo "   ElaOS"
+    cat <<'EOF'
+    Steam wurde beendet.
+
+     1) Steam neu starten
+     2) Einstellungen (Textmodus)
+     3) Neu starten
+     4) Ausschalten
+     5) Terminal
+     6) Diagnose-Bericht speichern
+
+EOF
+    read -rp "   Auswahl [1]: " c
+    case "${c:-1}" in
+      1) return 0 ;;
+      2) settings ;;
+      3) systemctl reboot ; sleep 5 ;;
+      4) systemctl poweroff ; sleep 5 ;;
+      5) exit 0 ;;
+      6) elaos-diag ; pause ;;
+    esac
+  done
+}
+
+# --- Hat sich die Grafik-Hardware geaendert? Dann den Treiber automatisch anpassen (einmal pro Start) ---
+gpu_boot_check() {
+  command -v elaos-gpu >/dev/null 2>&1 || return 0
+  local out a
+  out=$(elaos-gpu check 2>&1) && return 0
+  clear
+  elaos-banner 2>/dev/null || true
+  echo "$out"
+  echo
+  read -rp "   Grafiktreiber jetzt automatisch anpassen? (dauert 1-3 Minuten) [J/n] " a
+  if [[ "${a,,}" != n* ]]; then
+    if elaos-helper gpu apply auto; then
+      read -rp "   Fertig. Jetzt neu starten? [J/n] " a
+      if [[ "${a,,}" != n* ]]; then systemctl reboot; sleep 5; fi
+    else
+      echo "   Das hat nicht geklappt. Versuche es spaeter in den Einstellungen unter 'Grafik' erneut."
+      pause
+    fi
+  fi
+}
+gpu_boot_check
+
+fails=0
+while true; do
+  ensure_network
+  ensure_steam_play
+  ensure_flathub
+  flatpak_update_daily
+
+  elaos-shortcuts >/dev/null 2>&1
+  sc_rc=$?
+  watcher_pid=""
+  if (( sc_rc == 2 )); then
+    shortcuts_watcher &
+    watcher_pid=$!
+  fi
+
+  start=$SECONDS
+  launch_steam
+  rc=$?
+  [[ -n "$watcher_pid" ]] && kill "$watcher_pid" 2>/dev/null
+
+  # Anforderungen aus den Einstellungen: Neustart / Reparatur von Steam
+  if [[ -e "$ELAOS_CONF/repair" ]]; then
+    rm -f "$ELAOS_CONF/repair"
+    rm -rf "$STEAM_DIR/package"
+    touch "$ELAOS_CONF/restart"
+  fi
+  if [[ -e "$ELAOS_CONF/restart" ]]; then
+    rm -f "$ELAOS_CONF/restart"
+    sleep 1
+    continue
+  fi
+
+  if (( rc != 0 )); then
+    if (( SECONDS - start < 20 )); then fails=$((fails + 1)); else fails=0; fi
+    if (( fails >= 3 )); then
+      fails=0
+      if prime_enabled; then
+        echo "Steam startet mit der NVIDIA-Grafik nicht - schalte auf die Standard-Grafik um."
+        conf_set PRIME off
+        sleep 3
+      elif display_is_custom; then
+        echo "Steam startet mit den eigenen Anzeige-Einstellungen nicht - setze sie auf Standard zurueck."
+        conf_reset_display
+        sleep 3
+      else
+        echo "Steam startet nicht (3 Fehlversuche in Folge)."
+        read -rp "Enter fuer das Menue..." _
+        menu
+      fi
+    fi
+    sleep 2
+  else
+    menu
+  fi
+done

@@ -1,0 +1,156 @@
+#!/usr/bin/env python3
+"""Legt die ElaOS-Verknuepfungen (Dateien, App-Store, ElaOS Einstellungen, Terminal) in Steams
+Bibliothek an, damit sie im Big-Picture-Modus erreichbar sind.
+
+Aufruf (nur wenn Steam NICHT laeuft; Steam ueberschreibt die Datei beim Beenden):
+  elaos-shortcuts            Verknuepfungen anlegen/ergaenzen
+Exit-Codes: 0 = fertig, 2 = noch kein Steam-Benutzer vorhanden, 3 = Steam laeuft
+"""
+import glob
+import os
+import struct
+import subprocess
+import sys
+import zlib
+
+ENTRIES = [
+    ("Dateien", "files"),
+    ("App-Store", "store"),
+    ("ElaOS Einstellungen", "settings"),
+    ("Terminal", "terminal"),
+]
+EXE = '"/usr/local/bin/elaos-launch"'
+START = '"/usr/local/bin/"'
+
+
+def parse(data, pos=0):
+    """Minimaler Parser fuer Steams binaeres VDF (Typen 0 = Block, 1 = Text, 2 = Zahl, 8 = Ende)."""
+    out = {}
+    while pos < len(data):
+        t = data[pos]
+        pos += 1
+        if t == 0x08:
+            return out, pos
+        end = data.index(b"\x00", pos)
+        key = data[pos:end].decode("utf-8", "replace")
+        pos = end + 1
+        if t == 0x00:
+            val, pos = parse(data, pos)
+            out[key] = (0x00, val)
+        elif t == 0x01:
+            end = data.index(b"\x00", pos)
+            out[key] = (0x01, data[pos:end].decode("utf-8", "replace"))
+            pos = end + 1
+        elif t == 0x02:
+            out[key] = (0x02, struct.unpack("<I", data[pos:pos + 4])[0])
+            pos += 4
+        else:
+            raise ValueError("unbekannter VDF-Typ %d" % t)
+    return out, pos
+
+
+def dump(d):
+    b = bytearray()
+    for key, (t, val) in d.items():
+        b.append(t)
+        b += key.encode("utf-8") + b"\x00"
+        if t == 0x00:
+            b += dump(val)
+        elif t == 0x01:
+            b += val.encode("utf-8") + b"\x00"
+        else:
+            b += struct.pack("<I", val)
+    b.append(0x08)
+    return bytes(b)
+
+
+def field(entry, name):
+    """Textfeld eines Eintrags, Gross-/Kleinschreibung egal."""
+    for key, (t, val) in entry.items():
+        if key.lower() == name.lower() and t == 0x01:
+            return val
+    return ""
+
+
+def make_entry(name, opt):
+    appid = (zlib.crc32((EXE + name).encode("utf-8")) & 0xFFFFFFFF) | 0x80000000
+    return {
+        "appid": (2, appid),
+        "AppName": (1, name),
+        "Exe": (1, EXE),
+        "StartDir": (1, START),
+        "icon": (1, ""),
+        "ShortcutPath": (1, ""),
+        "LaunchOptions": (1, opt),
+        "IsHidden": (2, 0),
+        "AllowDesktopConfig": (2, 1),
+        "AllowOverlay": (2, 1),
+        "OpenVR": (2, 0),
+        "Devkit": (2, 0),
+        "DevkitGameID": (1, ""),
+        "DevkitOverrideAppID": (2, 0),
+        "LastPlayTime": (2, 0),
+        "FlatpakAppID": (1, ""),
+        "tags": (0, {}),
+    }
+
+
+def merge(path):
+    top = {"shortcuts": (0, {})}
+    if os.path.exists(path) and os.path.getsize(path) > 0:
+        with open(path, "rb") as f:
+            raw = f.read()
+        top, _ = parse(raw)
+        if "shortcuts" not in top or top["shortcuts"][0] != 0:
+            top["shortcuts"] = (0, {})
+        bak = path + ".elaos-bak"
+        if not os.path.exists(bak):
+            with open(bak, "wb") as f:
+                f.write(raw)
+    items = top["shortcuts"][1]
+    have = set()
+    for _, (t, entry) in items.items():
+        # Steam schreibt die Schluessel je nach Version gross ("AppName") oder klein ("appname")
+        if t == 0 and "elaos-launch" in field(entry, "Exe"):
+            have.add(field(entry, "AppName"))
+    nums = [int(k) for k in items if k.isdigit()]
+    nxt = (max(nums) + 1) if nums else 0
+    changed = False
+    for name, opt in ENTRIES:
+        if name not in have:
+            items[str(nxt)] = (0x00, make_entry(name, opt))
+            nxt += 1
+            changed = True
+    if changed:
+        tmp = path + ".elaos-tmp"
+        with open(tmp, "wb") as f:
+            f.write(dump(top))
+        os.replace(tmp, path)
+    return changed
+
+
+def steam_running():
+    try:
+        return subprocess.run(["pgrep", "-u", str(os.getuid()), "-x", "steam"],
+                              stdout=subprocess.DEVNULL).returncode == 0
+    except OSError:
+        return False
+
+
+def main():
+    base = os.path.expanduser("~/.local/share/Steam/userdata")
+    users = [d for d in glob.glob(os.path.join(base, "[1-9]*")) if os.path.isdir(os.path.join(d, "config"))]
+    if not users:
+        return 2
+    if steam_running():
+        return 3
+    for u in users:
+        try:
+            merge(os.path.join(u, "config", "shortcuts.vdf"))
+        except Exception as exc:  # nie Steams Start verhindern
+            print("elaos-shortcuts: %s: %s" % (u, exc), file=sys.stderr)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

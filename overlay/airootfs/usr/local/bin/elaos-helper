@@ -1,0 +1,114 @@
+#!/usr/bin/env bash
+# ElaOS Root-Helfer: fuehrt NUR die unten aufgelisteten Aktionen aus.
+# Die Gruppe 'wheel' darf ihn per sudo OHNE Passwort starten (damit die grafischen Einstellungen
+# funktionieren). Eingaben werden geprueft; es gibt keine freie Befehlsausfuehrung.
+set -euo pipefail
+[[ $EUID -eq 0 ]] || exec sudo /usr/local/bin/elaos-helper "$@"
+
+act="${1:-}"
+arg="${2:-}"
+
+reload_fw() { systemctl reload nftables 2>/dev/null || systemctl restart nftables; }
+
+audit() {
+  ok()  { printf '[ OK ]  %s\n' "$*"; }
+  bad() { printf '[ !! ]  %s\n' "$*"; }
+  inf() { printf '[ i  ]  %s\n' "$*"; }
+
+  if systemctl is-active -q nftables; then ok "Firewall (nftables) laeuft"; else bad "Firewall laeuft NICHT"; fi
+  if nft list ruleset 2>/dev/null | grep -q 'policy drop'; then
+    ok "Alles Eingehende wird standardmaessig verworfen"
+  else
+    bad "Keine Drop-Regel gefunden"
+  fi
+  if [[ -e /etc/nftables.d/10-remoteplay.nft ]]; then
+    inf "Steam Remote Play / Streaming im Heimnetz ist ERLAUBT (Ports offen)"
+  else
+    ok "Streaming-Ports sind geschlossen"
+  fi
+  if [[ "$(passwd -S root 2>/dev/null | awk '{print $2}')" == "L" ]]; then
+    ok "Root-Konto ist gesperrt (kein Login als root)"
+  else
+    bad "Root-Konto ist nicht gesperrt"
+  fi
+  if systemctl is-active -q sshd; then bad "SSH-Server laeuft"; else ok "Kein SSH-Server aktiv"; fi
+  local n
+  n=$(ss -H -tuln 2>/dev/null | awk '{print $5}' | grep -vcE '^(127\.|\[::1\]|::1)' || true)
+  inf "Nach aussen lauschende Netzwerk-Ports: ${n:-0} (die Firewall blockt Zugriffe von aussen)"
+  if grep -rhE 'NOPASSWD' /etc/sudoers /etc/sudoers.d 2>/dev/null | grep -v elaos-helper | grep -qv '^#'; then
+    bad "Es gibt sudo-Regeln ohne Passwort ausser dem ElaOS-Helfer"
+  else
+    ok "sudo verlangt ein Passwort (ausser fuer den begrenzten ElaOS-Helfer)"
+  fi
+  if systemctl is-enabled -q elaos-update.timer 2>/dev/null; then
+    ok "Automatische Updates sind AN"
+  else
+    bad "Automatische Updates sind AUS"
+  fi
+  if [[ "$(sysctl -n kernel.kptr_restrict 2>/dev/null)" == "2" ]]; then
+    ok "Kernel-Haertung aktiv (sysctl)"
+  else
+    bad "Kernel-Haertung nicht aktiv"
+  fi
+  local run inst
+  run=$(uname -r)
+  inst=$(pacman -Q linux 2>/dev/null | awk '{print $2}')
+  if [[ -n "$inst" && "${run//-/.}" != *"${inst//-/.}"* ]]; then
+    inf "Ein neuer Kernel ist installiert - bitte neu starten (laeuft: $run, installiert: $inst)"
+  else
+    ok "Der laufende Kernel ist aktuell"
+  fi
+  local last
+  last=$(grep -a 'starting full system upgrade' /var/log/pacman.log 2>/dev/null | tail -n1 | sed 's/^\[\([^]]*\)\].*/\1/')
+  inf "Letztes System-Update: ${last:-unbekannt}"
+}
+
+case "$act" in
+  update)
+    pacman -Syu --noconfirm ;;
+  remoteplay)
+    case "$arg" in
+      on)
+        install -d /etc/nftables.d
+        cat > /etc/nftables.d/10-remoteplay.nft <<'EOF'
+# Steam Remote Play / In-Home-Streaming (Erkennung und Streaming im Heimnetz)
+udp dport 27031-27036 accept
+tcp dport 27036-27037 accept
+udp dport 4380 accept
+EOF
+        reload_fw ;;
+      off)
+        rm -f /etc/nftables.d/10-remoteplay.nft
+        reload_fw ;;
+      *) echo "Aufruf: remoteplay on|off" >&2; exit 2 ;;
+    esac ;;
+  autoupdate)
+    case "$arg" in
+      on)  systemctl enable --now elaos-update.timer ;;
+      off) systemctl disable --now elaos-update.timer ;;
+      *) echo "Aufruf: autoupdate on|off" >&2; exit 2 ;;
+    esac ;;
+  lid)
+    case "$arg" in suspend|ignore) ;; *) echo "Aufruf: lid suspend|ignore" >&2; exit 2 ;; esac
+    install -d /etc/systemd/logind.conf.d
+    printf '[Login]\nHandleLidSwitch=%s\nHandleLidSwitchExternalPower=%s\n' "$arg" "$arg" \
+      > /etc/systemd/logind.conf.d/50-elaos-lid.conf
+    echo "Gilt nach dem naechsten Neustart." ;;
+  timezone)
+    if [[ "$arg" =~ ^[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*$ && -f "/usr/share/zoneinfo/$arg" ]]; then
+      ln -sf "/usr/share/zoneinfo/$arg" /etc/localtime
+    else
+      echo "Ungueltige Zeitzone" >&2; exit 2
+    fi ;;
+  gpu)
+    case "$arg" in
+      apply)
+        case "${3:-}" in auto|open|legacy|free) ;; *) echo "Aufruf: gpu apply auto|open|legacy|free" >&2; exit 2 ;; esac
+        /usr/local/bin/elaos-gpu apply "$3" ;;
+      *) echo "Aufruf: gpu apply <auto|open|legacy|free>" >&2; exit 2 ;;
+    esac ;;
+  reboot)   systemctl reboot ;;
+  poweroff) systemctl poweroff ;;
+  audit)    audit ;;
+  *) echo "Unbekannte Aktion: $act" >&2; exit 2 ;;
+esac

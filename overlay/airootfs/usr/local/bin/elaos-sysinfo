@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# ElaOS Systeminformationen. Mit --plain: ohne Farben und ohne Pause (fuer die Einstellungs-App).
+export LC_ALL=C
+PLAIN=0
+[[ "${1:-}" == "--plain" ]] && PLAIN=1
+# shellcheck disable=SC1091
+[[ -r /usr/local/lib/elaos/common.sh ]] && . /usr/local/lib/elaos/common.sh
+
+if (( PLAIN )); then
+  sec() { printf '\n== %s ==\n' "$1"; }
+  row() { printf '  %-14s %s\n' "$1" "$2"; }
+else
+  sec() { printf '\n\033[1;35m== %s ==\033[0m\n' "$1"; }
+  row() { printf '  \033[0;36m%-14s\033[0m %s\n' "$1" "$2"; }
+fi
+cat_() { cat "$1" 2>/dev/null; }
+
+if (( ! PLAIN )); then
+  clear
+  elaos-banner 2>/dev/null || true
+fi
+
+# --- System ---------------------------------------------------------------
+sec "System"
+row "ElaOS" "$(. /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-ElaOS}") ($(uname -m))"
+row "Kernel" "$(uname -r)"
+row "Rechnername" "$(hostname)"
+dev="$(cat_ /sys/class/dmi/id/sys_vendor) $(cat_ /sys/class/dmi/id/product_name)"
+[[ "$dev" != " " ]] && row "Geraet" "$dev"
+row "Laufzeit" "$(uptime -p | sed 's/^up //')"
+row "Datum/Zeit" "$(date '+%d.%m.%Y %H:%M')"
+if [[ -d /sys/firmware/efi ]]; then row "Boot" "UEFI"; else row "Boot" "BIOS"; fi
+
+# --- Prozessor & Speicher -------------------------------------------------------
+sec "Prozessor & Arbeitsspeicher"
+row "CPU" "$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n1)"
+row "Threads" "$(nproc)"
+row "RAM" "$(free -h | awk '/^Mem:/ {print $3 " von " $2 " belegt"}')"
+row "Swap (zram)" "$(free -h | awk '/^Swap:/ {print $3 " von " $2 " belegt"}')"
+
+# --- Grafik -----------------------------------------------------------------------
+sec "Grafik"
+while IFS= read -r line; do
+  [[ -n "$line" ]] && row "Grafikchip" "${line#*: }"
+done < <(lspci 2>/dev/null | grep -Ei 'vga|3d|display')
+for c in /sys/class/drm/card[0-9]; do
+  [[ -e "$c/device/driver" ]] && row "Treiber" "$(basename "$c"): $(basename "$(readlink -f "$c/device/driver")")"
+done
+if command -v vulkaninfo >/dev/null 2>&1; then
+  while IFS= read -r v; do row "Vulkan" "$v"; done < <(
+    vulkaninfo --summary 2>/dev/null | awk -F= '/deviceName/ {gsub(/^[ \t]+/, "", $2); print $2}')
+fi
+if command -v nvidia-smi >/dev/null 2>&1; then
+  n="$(nvidia-smi --query-gpu=name,driver_version --format=csv,noheader 2>/dev/null | head -n1)"
+  [[ -n "$n" ]] && row "NVIDIA" "$n"
+fi
+if [[ -r /etc/elaos/gpu-profile ]]; then row "NVIDIA-Profil" "$(cat /etc/elaos/gpu-profile)"; fi
+if command -v prime-run >/dev/null 2>&1 && declare -F conf_get >/dev/null; then
+  row "Spiele-GPU" "$([[ "$(conf_get PRIME off)" == on ]] && echo 'NVIDIA-Karte' || echo 'Standard-Grafik')"
+fi
+for s in /sys/class/drm/card*-*/status; do
+  [[ -r "$s" && "$(cat "$s")" == "connected" ]] || continue
+  d="$(dirname "$s")"
+  row "Bildschirm" "$(basename "$d" | sed 's/^card[0-9]*-//')  $(head -n1 "$d/modes" 2>/dev/null)"
+done
+if declare -F conf_get >/dev/null; then
+  row "Skalierung" "Render $(conf_get RENDER_SCALE 100)%, Programm-Zoom $(conf_get APP_ZOOM 100)%, Filter $(conf_get FILTER fsr)"
+fi
+
+# --- Laufwerke ------------------------------------------------------------------
+sec "Speicherplatz"
+row "System" "$(df -h --output=used,size,pcent / | tail -n1 | awk '{print $1 " von " $2 " belegt (" $3 ")"}')"
+while IFS= read -r line; do
+  [[ -n "$line" ]] && row "Laufwerk" "$line"
+done < <(lsblk -dno NAME,SIZE,MODEL -e 7,11 2>/dev/null | grep -v zram)
+
+# --- Akku -------------------------------------------------------------------------
+for b in /sys/class/power_supply/BAT*; do
+  [[ -d "$b" ]] || continue
+  sec "Akku"
+  row "Ladung" "$(cat_ "$b/capacity")% ($(cat_ "$b/status"))"
+  full="$(cat_ "$b/energy_full")"; design="$(cat_ "$b/energy_full_design")"
+  if [[ -z "$full" ]]; then full="$(cat_ "$b/charge_full")"; design="$(cat_ "$b/charge_full_design")"; fi
+  if [[ -n "$full" && -n "$design" && "$design" -gt 0 ]]; then
+    row "Gesundheit" "$(( 100 * full / design ))% der Neukapazitaet"
+  fi
+  break
+done
+
+# --- Netzwerk ---------------------------------------------------------------------
+sec "Netzwerk"
+while IFS= read -r line; do
+  [[ -n "$line" ]] && row "WLAN-Chip" "${line#*: }"
+done < <(lspci 2>/dev/null | grep -Ei 'network controller|wireless')
+while read -r name state addr _; do
+  [[ "$name" == "lo" ]] && continue
+  row "$name" "$state ${addr:-}"
+done < <(ip -4 -br addr 2>/dev/null)
+ssid="$(nmcli -t -f active,ssid dev wifi 2>/dev/null | awk -F: '$1=="yes" {print $2; exit}')"
+[[ -n "$ssid" ]] && row "WLAN" "$ssid"
+if curl -fsI --max-time 4 https://archlinux.org >/dev/null 2>&1; then row "Internet" "verbunden"; else row "Internet" "keine Verbindung"; fi
+
+# --- Software -----------------------------------------------------------------------
+sec "Software"
+for p in steam gamescope mesa linux; do
+  v="$(pacman -Q "$p" 2>/dev/null | awk '{print $2}')"
+  [[ -n "$v" ]] && row "$p" "$v"
+done
+last="$(grep -a 'starting full system upgrade' /var/log/pacman.log 2>/dev/null | tail -n1 | sed 's/^\[\([^]]*\)\].*/\1/')"
+[[ -n "$last" ]] && row "Letztes Update" "$last"
+row "Auto-Update" "$(systemctl is-enabled elaos-update.timer 2>/dev/null || echo nicht eingerichtet)"
+if systemctl is-active -q nftables 2>/dev/null; then row "Firewall" "aktiv"; else row "Firewall" "nicht aktiv"; fi
+
+if (( ! PLAIN )); then
+  echo
+  read -rp "  Enter zum Zurueckkehren..." _
+fi
+exit 0

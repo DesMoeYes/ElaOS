@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# ElaOS Live-Menue (erscheint nach dem Booten vom USB-Stick)
+sudo rfkill unblock all 2>/dev/null || true   # WLAN nicht per Software gesperrt
+while true; do
+  clear
+  elaos-banner 2>/dev/null || echo "   ElaOS (Live)"
+  cat <<'EOF'
+     1) ElaOS auf diesem Computer installieren
+     2) Systeminformationen (Hardware pruefen)
+     3) Netzwerk / WLAN einrichten
+     4) Steam ausprobieren (Test, braucht Internet + viel RAM)
+     5) Diagnose-Bericht speichern (bei Problemen)
+     6) Terminal
+     7) Neu starten
+     8) Ausschalten
+
+EOF
+  read -rp "   Auswahl [1]: " c
+  case "${c:-1}" in
+    1) sudo elaos-install ; read -rp "Enter zum Fortfahren..." _ ;;
+    2) elaos-sysinfo ;;
+    3) nmtui ;;
+    4) steam-session ;;
+    5) elaos-diag ; read -rp "Enter zum Fortfahren..." _ ;;
+    6) exit 0 ;;
+    7) systemctl reboot ; sleep 5 ;;
+    8) systemctl poweroff ; sleep 5 ;;
+  esac
+done

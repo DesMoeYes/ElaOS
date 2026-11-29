@@ -1,0 +1,31 @@
+# ElaOS - Programme fuer das installierte System (nicht in der Live-ISO)
+# Fehlende Pakete werden beim Installieren uebersprungen (mit Warnung), die Installation bricht nicht ab.
+
+# Dateimanager (Thunar) + USB-Sticks, Handys, Windows-Laufwerke
+thunar
+thunar-volman
+tumbler
+gvfs
+gvfs-mtp
+udisks2
+ntfs-3g
+exfatprogs
+
+# App-Store (Flathub) fuer offizielle Linux-Apps
+flatpak
+gnome-software
+xdg-desktop-portal-gtk
+xdg-utils
+
+# Einstellungen
+yad
+xterm
+python
+adwaita-icon-theme
+blueman
+pavucontrol
+power-profiles-daemon
+brightnessctl
+
+# Sicherheit
+nftables

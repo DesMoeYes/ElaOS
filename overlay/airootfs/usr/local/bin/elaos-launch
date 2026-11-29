@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# Startet ElaOS-Programme (Dateien, App-Store, Einstellungen, Terminal) mit dunklem Design und Zoom.
+# Wird von den Verknuepfungen in Steams Bibliothek aufgerufen.
+# shellcheck disable=SC1091
+. /usr/local/lib/elaos/common.sh
+
+export GTK_THEME=Adwaita:dark
+export GDK_BACKEND=x11
+
+zoom=$(conf_get APP_ZOOM 100)
+[[ "$zoom" =~ ^[0-9]+$ ]] || zoom=100
+GDK_DPI_SCALE=$(awk -v z="$zoom" 'BEGIN { printf "%.2f", z / 100 }')
+export GDK_DPI_SCALE
+export QT_SCALE_FACTOR="$GDK_DPI_SCALE"
+
+case "${1:-}" in
+  files)    exec thunar ;;
+  store)    exec gnome-software ;;
+  settings) exec elaos-settings ;;
+  terminal) exec xterm -fa Monospace -fs 13 -bg '#1a1030' -fg '#f0e8ff' -cr '#b48cff' -title ElaOS ;;
+  *) echo "Aufruf: elaos-launch files|store|settings|terminal" >&2; exit 2 ;;
+esac

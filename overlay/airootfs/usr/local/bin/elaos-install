@@ -1,0 +1,555 @@
+#!/usr/bin/env bash
+# ElaOS Installer: installiert ein frisches, aktuelles Arch-System, das direkt in Steam bootet.
+# Die Pakete werden beim Installieren aus dem Internet geladen -> immer der neueste Stand.
+# Alles wird in /var/log/elaos-install.log protokolliert (bei Problemen: Foto vom Bildschirm
+# oder 'elaos-diag' ausfuehren).
+set -Eeuo pipefail
+
+SHARE=/usr/local/share/elaos
+LOCAL_REPO="$SHARE/repo"          # vorgebaute Legacy-NVIDIA-Pakete (nur in der ElaOS-ISO)
+PCONF=/tmp/pacman-target.conf
+LOG=/var/log/elaos-install.log
+STEP=0
+TOTAL=9
+
+# shellcheck disable=SC1091
+. /usr/local/lib/elaos/gpu.sh   # Treiberwahl nach Chip-Familie (gemeinsam mit elaos-gpu)
+
+if [[ $EUID -ne 0 ]]; then exec sudo "$0" "$@"; fi
+
+# Protokoll mitschreiben; 'script' behaelt das Terminalverhalten (z.B. pacman-Fortschrittsbalken)
+if [[ -z "${ELAOS_LOGGING:-}" ]] && command -v script >/dev/null 2>&1; then
+  export ELAOS_LOGGING=1
+  exec script -qefa "$LOG" -c "$(printf '%q ' "$0" "$@")"
+fi
+
+# --- Ausgabe-Helfer -------------------------------------------------------------
+say()  { printf '\n\033[1;35m==> %s\033[0m\n' "$*"; }
+step() { STEP=$((STEP + 1)); printf '\n\033[1;35m[%d/%d] %s\033[0m\n' "$STEP" "$TOTAL" "$*"; }
+info() { printf '    %s\n' "$*"; }
+warn() { printf '\033[1;33m    Hinweis: %s\033[0m\n' "$*"; }
+die()  { printf '\n\033[1;31mFehler: %s\033[0m\n' "$*" >&2; echo "Protokoll: $LOG" >&2; exit 1; }
+ask()  { local r; read -rp "    $1 [$2]: " r; printf -v "$3" '%s' "${r:-$2}"; }
+
+on_err() {
+  local rc=$1 line=$2 cmd=$3
+  trap - ERR
+  printf '\n\033[1;31m=== FEHLER (Code %s) in Zeile %s ===\033[0m\n' "$rc" "$line" >&2
+  printf '  Befehl: %s\n' "$cmd" >&2
+  echo "  Protokoll: $LOG" >&2
+  echo "  -> Mach ein FOTO/Screenshot vom Bildschirm und schick es weiter." >&2
+  echo "  -> Oder fuehre 'elaos-diag' aus: speichert einen Bericht (auch auf USB-Stick)." >&2
+  exit "$rc"
+}
+trap 'on_err $? $LINENO "$BASH_COMMAND"' ERR
+
+clear
+elaos-banner 2>/dev/null || true
+rfkill unblock all 2>/dev/null || true
+cat <<'EOF'
+  Willkommen beim ElaOS-Installer.
+
+  Ablauf (je nach Internet ca. 10-25 Minuten):
+    1 Systempruefung     2 Laufwerk waehlen    3 Einstellungen
+    4 Hardware erkennen  5 Partitionieren      6 Pakete laden
+    7 ElaOS einrichten   8 System konfigurieren 9 Bootloader
+
+  Bitte waehrend der Installation Strom und Internet nicht trennen.
+  Bei einem Fehler: Foto vom Bildschirm machen - das Protokoll wird mitgeschrieben.
+EOF
+
+# =============================================================================
+step "Systempruefung"
+# =============================================================================
+[[ -d /sys/firmware/efi/efivars ]] || die "Nicht im UEFI-Modus gestartet (BIOS/CSM wird nicht unterstuetzt). Im Firmware-Menue UEFI-Start waehlen."
+info "UEFI-Modus: ok"
+
+RAM_MB=$(awk '/^MemTotal:/ {print int($2 / 1024)}' /proc/meminfo)
+info "Arbeitsspeicher: ${RAM_MB} MB"
+(( RAM_MB >= 3500 )) || warn "Weniger als 4 GB RAM - ElaOS laeuft, Spiele werden aber eingeschraenkt sein."
+
+IS_LAPTOP=0
+compgen -G "/sys/class/power_supply/BAT*" >/dev/null && IS_LAPTOP=1
+if (( IS_LAPTOP )); then info "Geraetetyp: Laptop (Akku erkannt)"; else info "Geraetetyp: Desktop/ohne Akku"; fi
+
+timedatectl set-ntp true >/dev/null 2>&1 || true   # falsche Uhrzeit verursacht sonst Signaturfehler
+sleep 2
+
+if ! curl -fsI --max-time 10 https://archlinux.org >/dev/null 2>&1; then
+  echo
+  ip -br addr 2>/dev/null | sed 's/^/    /' || true
+  die "Keine Internetverbindung. Im Hauptmenue 'Netzwerk / WLAN einrichten' waehlen, oder Netzwerkkabel bzw. Handy per USB-Tethering anschliessen."
+fi
+info "Internet: ok"
+
+# =============================================================================
+step "Laufwerk waehlen"
+# =============================================================================
+echo
+lsblk -dpno NAME,SIZE,TRAN,MODEL -e 7,11 | sed 's/^/    /'
+echo
+read -rp "    Auf welches Laufwerk installieren? (z.B. /dev/nvme0n1 oder /dev/sda): " DISK
+[[ -b "$DISK" ]] || die "$DISK ist kein Laufwerk."
+if [[ -n "$(lsblk -lno MOUNTPOINTS "$DISK" 2>/dev/null | tr -d '[:space:]')" ]]; then
+  die "$DISK ist eingehaengt (vermutlich der Installationsstick). Bitte ein anderes Laufwerk waehlen."
+fi
+live_src=$(findmnt -no SOURCE /run/archiso/bootmnt 2>/dev/null || true)
+if [[ -n "$live_src" ]]; then
+  live_disk=$(lsblk -no PKNAME "$live_src" 2>/dev/null | head -n1 || true)
+  if [[ -n "$live_disk" && "/dev/$live_disk" == "$DISK" ]]; then
+    die "Das ist der USB-Stick, von dem gebootet wurde."
+  fi
+fi
+DISK_BYTES=$(blockdev --getsize64 "$DISK")
+(( DISK_BYTES >= 20 * 1024 * 1024 * 1024 )) || die "Das Laufwerk ist kleiner als 20 GB - zu klein fuer ElaOS + Spiele."
+
+echo
+info "Inhalt von $DISK:"
+lsblk "$DISK" | sed 's/^/    /'
+echo
+printf '\033[1;31m    ACHTUNG: ALLE Daten auf %s werden geloescht (auch ein vorhandenes Windows)!\033[0m\n' "$DISK"
+read -rp "    Zum Bestaetigen 'JA' eingeben: " c
+[[ "$c" == "JA" ]] || die "Abgebrochen."
+
+# =============================================================================
+step "Einstellungen"
+# =============================================================================
+ask "Rechnername" "elaos" NEWHOST
+[[ "$NEWHOST" =~ ^[a-zA-Z0-9][a-zA-Z0-9-]{0,62}$ ]] || die "Ungueltiger Rechnername (nur Buchstaben, Ziffern, Bindestrich)."
+ask "Benutzername" "ela" NEWUSER
+[[ "$NEWUSER" =~ ^[a-z_][a-z0-9_-]*$ ]] || die "Ungueltiger Benutzername (nur Kleinbuchstaben, Ziffern, _ und -)."
+ask "Zeitzone" "Europe/Berlin" TZ_NAME
+[[ -e "/usr/share/zoneinfo/$TZ_NAME" ]] || die "Unbekannte Zeitzone."
+ask "Sprache (Locale)" "de_DE.UTF-8" LOCALE_NAME
+ask "Tastaturlayout (z.B. de-latin1, us)" "de-latin1" KEYMAP_NAME
+KB_LAYOUT="${KEYMAP_NAME%%-*}"
+[[ "$KB_LAYOUT" == "uk" ]] && KB_LAYOUT=gb
+
+echo
+info "Passwort fuer $NEWUSER (mindestens 8 Zeichen). Es schuetzt den Administrator-Zugang."
+while true; do
+  read -rsp "    Passwort: " PW1; echo
+  read -rsp "    Passwort wiederholen: " PW2; echo
+  if [[ ${#PW1} -ge 8 && "$PW1" == "$PW2" ]]; then break; fi
+  echo "    Zu kurz (unter 8 Zeichen) oder die Eingaben sind verschieden - nochmal."
+done
+
+# =============================================================================
+step "Hardware erkennen"
+# =============================================================================
+say "Bereite Paketquellen vor"
+sed '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf > "$PCONF"
+grep -q '^\[multilib\]' "$PCONF" || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> "$PCONF"
+pacman --config "$PCONF" -Sy --noconfirm archlinux-keyring || true
+pkg_exists() { pacman --config "$PCONF" -Si "$1" >/dev/null 2>&1; }
+
+EXTRA_PKGS=()
+KERNEL_OPTS="quiet splash loglevel=3"
+USE_LOCAL_REPO=0
+PRIME_DEFAULT=off
+GPU_DESC="freier Treiber (Mesa)"
+
+CPU_NAME=$(lscpu | sed -n 's/^Model name:[[:space:]]*//p' | head -n1)
+GPU_INFO=$(lspci -nn | grep -Ei 'vga|3d|display' || true)
+NET_INFO=$(lspci -nn | grep -Ei 'network controller|wireless' || true)
+GPU_COUNT=$(grep -Eic 'vga|3d|display' <<<"$GPU_INFO" || true)
+
+echo
+info "Prozessor:   ${CPU_NAME:-unbekannt}"
+while IFS= read -r l; do
+  if [[ -n "$l" ]]; then info "Grafikchip:  ${l#*: }"; fi
+done <<<"$GPU_INFO"
+while IFS= read -r l; do
+  if [[ -n "$l" ]]; then info "WLAN-Chip:   ${l#*: }"; fi
+done <<<"$NET_INFO"
+if [[ -z "$NET_INFO" ]]; then info "WLAN-Chip:   (kein PCI-WLAN-Chip gefunden - USB-Adapter oder Kabel moeglich)"; fi
+
+# NVIDIA: Treiber nach Chip-FAMILIE waehlen (Tabelle gpu-profiles.conf), nicht nach einer bestimmten Karte.
+# Der Booteintrag bleibt hardware-unabhaengig; die Treiber-Einstellung steckt in /etc/modprobe.d und
+# /etc/elaos (wird von 'elaos-gpu' verwaltet und folgt spaeter der Hardware).
+GPU_PROFILE=none
+NV_NAME=""
+NV_LINE=$(gpu_nvidia_lines)
+NV_LINE=${NV_LINE%%$'\n'*}
+if [[ -n "$NV_LINE" ]]; then
+  NV_NAME="${NV_LINE#*: }"
+  NV_NAME="${NV_NAME%% \[10de:*}"
+  REC=$(gpu_recommended_profile)
+  REPO_OK=0
+  if [[ -e "$LOCAL_REPO/elaos-local.db" ]]; then REPO_OK=1; fi
+  case "$REC" in
+    open)   REC_DESC="Turing oder neuer -> NVIDIA offen (nvidia-open)" ;;
+    legacy)
+      if (( REPO_OK )); then
+        REC_DESC="Maxwell/Pascal/Volta -> NVIDIA Legacy 580xx (in dieser ISO enthalten)"
+      else
+        REC_DESC="Maxwell/Pascal/Volta, aber der Legacy-Treiber fehlt in diesem Setup -> freier Treiber"
+        REC=free
+      fi ;;
+    *)      REC_DESC="aeltere Karte -> freier Treiber (Mesa)"; REC=free ;;
+  esac
+  echo
+  info "NVIDIA-Karte: $NV_NAME"
+  info "Empfehlung:   $REC_DESC"
+  echo "      1) Empfehlung uebernehmen"
+  echo "      2) NVIDIA offen (nvidia-open; GTX 16xx / RTX und neuer)"
+  echo "      3) NVIDIA Legacy 580xx (Maxwell/Pascal/Volta, z.B. GTX 960M)"
+  echo "      4) Freier Treiber (Mesa/nouveau)"
+  read -rp "    Auswahl [1]: " a
+  case "${a:-1}" in
+    2) GPU_PROFILE=open ;;
+    3) GPU_PROFILE=legacy ;;
+    4) GPU_PROFILE=free ;;
+    *) GPU_PROFILE=$REC ;;
+  esac
+  if [[ "$GPU_PROFILE" == legacy ]] && (( ! REPO_OK )); then
+    warn "Der Legacy-Treiber ist in diesem Setup nicht enthalten - nehme den freien Treiber."
+    GPU_PROFILE=free
+  fi
+  if [[ "$GPU_PROFILE" == open ]] && ! pkg_exists nvidia-open; then
+    warn "nvidia-open ist nicht verfuegbar - nehme den freien Treiber."
+    GPU_PROFILE=free
+  fi
+  if [[ "$GPU_PROFILE" != free ]]; then
+    read -ra P_PKGS <<<"$(gpu_profile_field "$GPU_PROFILE" pkgs)"
+    EXTRA_PKGS+=("${P_PKGS[@]}")
+    GPU_DESC="NVIDIA ($GPU_PROFILE)"
+    if [[ "$GPU_PROFILE" == legacy ]]; then USE_LOCAL_REPO=1; fi
+    # Optimus-Laptop (zweiter Grafikchip fuer die Anzeige): Spiele auf der NVIDIA-Karte starten
+    if (( GPU_COUNT > 1 )); then
+      EXTRA_PKGS+=(nvidia-prime)
+      PRIME_DEFAULT=on
+      info "Laptop mit zwei Grafikchips: Spiele laufen auf der NVIDIA-Karte (in den Einstellungen umschaltbar)."
+    fi
+  fi
+  info "Der Treiber laesst sich spaeter unter Einstellungen > Grafik wechseln und folgt automatisch der Hardware."
+fi
+
+# WLAN: alte Broadcom-Chips brauchen den proprietaeren wl-Treiber
+if grep -qi broadcom <<<"$NET_INFO"; then
+  if pkg_exists broadcom-wl-dkms; then
+    EXTRA_PKGS+=(broadcom-wl-dkms linux-headers dkms base-devel)
+    info "Broadcom-WLAN erkannt: proprietaerer Treiber (broadcom-wl-dkms) wird mitinstalliert."
+  else
+    warn "Broadcom-WLAN erkannt, aber broadcom-wl-dkms ist nicht verfuegbar."
+  fi
+fi
+
+# WLAN-Laendercode (damit alle Kanaele inkl. 5 GHz erlaubt sind)
+CC="${LOCALE_NAME#*_}"; CC="${CC%%.*}"
+[[ "$CC" =~ ^[A-Z]{2}$ ]] && KERNEL_OPTS+=" cfg80211.ieee80211_regdom=$CC"
+
+UCODE=()
+INITRD_UCODE=""
+case "$(grep -m1 vendor_id /proc/cpuinfo || true)" in
+  *GenuineIntel*) UCODE=(intel-ucode); INITRD_UCODE="initrd  /intel-ucode.img" ;;
+  *AuthenticAMD*) UCODE=(amd-ucode);   INITRD_UCODE="initrd  /amd-ucode.img" ;;
+esac
+
+# --- Zusammenfassung -------------------------------------------------------------
+echo
+printf '\033[1;35m    ---------------- Zusammenfassung ----------------\033[0m\n'
+info "Laufwerk:    $DISK ($(lsblk -dno SIZE "$DISK")) -> wird komplett geloescht"
+info "Benutzer:    $NEWUSER   Rechnername: $NEWHOST"
+info "Sprache:     $LOCALE_NAME   Tastatur: $KEYMAP_NAME   Zeitzone: $TZ_NAME"
+info "Grafik:      $GPU_DESC"
+info "Sicherheit:  Firewall an, Root-Konto gesperrt, automatische Updates"
+info "Enthalten:   Steam (Big Picture), Dateimanager, App-Store (Flathub), Einstellungen"
+echo
+read -rp "    Jetzt installieren? [J/n] " a
+[[ "${a,,}" == n* ]] && die "Abgebrochen."
+
+# =============================================================================
+step "Partitionieren"
+# =============================================================================
+umount -R /mnt 2>/dev/null || true
+for p in $(lsblk -lnpo NAME "$DISK"); do umount "$p" 2>/dev/null || true; done
+info "Loesche alte Partitionstabelle ..."
+wipefs -af "$DISK"
+info "Lege Partitionen an (1 GB EFI + Rest fuer ElaOS) ..."
+parted -s "$DISK" mklabel gpt \
+  mkpart ESP fat32 1MiB 1025MiB set 1 esp on \
+  mkpart root ext4 1025MiB 100%
+udevadm settle
+sleep 1
+if [[ "$DISK" == *[0-9] ]]; then P="${DISK}p"; else P="$DISK"; fi
+EFI="${P}1"; ROOT="${P}2"
+[[ -b "$EFI" && -b "$ROOT" ]] || die "Partitionen wurden nicht angelegt ($EFI / $ROOT)."
+info "Formatiere ..."
+mkfs.fat -F32 -n EFI "$EFI"
+mkfs.ext4 -F -L elaos "$ROOT"
+mount "$ROOT" /mnt
+mount --mkdir "$EFI" /mnt/boot
+info "Partitionierung fertig."
+
+# =============================================================================
+step "Pakete laden und installieren (das dauert am laengsten)"
+# =============================================================================
+if (( USE_LOCAL_REPO )); then
+  printf '\n[elaos-local]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$LOCAL_REPO" >> "$PCONF"
+fi
+
+filter_pkgs() {   # gueltige Paketnamen auf stdout, Hinweise auf stderr (fehlende Pakete werden uebersprungen)
+  local p
+  while read -r p; do
+    [[ -z "$p" || "$p" == \#* ]] && continue
+    if pkg_exists "$p"; then echo "$p"; else printf '    Hinweis: Paket %s nicht gefunden - uebersprungen\n' "$p" >&2; fi
+  done < "$1"
+}
+info "Pruefe Paketlisten ..."
+mapfile -t GAMING < <(filter_pkgs "$SHARE/gaming.txt")
+mapfile -t APPS   < <(filter_pkgs "$SHARE/apps.txt")
+GAMING_TEXT=$(printf '%s\n' "${GAMING[@]}")
+grep -qx steam <<<"$GAMING_TEXT" || die "Das Paket 'steam' wurde nicht gefunden (multilib-Repository nicht erreichbar?)."
+info "Installiere $(( ${#GAMING[@]} + ${#APPS[@]} + ${#EXTRA_PKGS[@]} + 8 )) Pakete (plus Abhaengigkeiten) ..."
+
+pac_ok=0
+for try in 1 2 3; do
+  if pacstrap -K -C "$PCONF" /mnt \
+       base linux linux-firmware sudo zram-generator plymouth "${UCODE[@]}" "${GAMING[@]}" "${APPS[@]}" "${EXTRA_PKGS[@]}"; then
+    pac_ok=1; break
+  fi
+  warn "Installation fehlgeschlagen (Versuch $try von 3). Neuer Versuch in 10 Sekunden ..."
+  sleep 10
+done
+(( pac_ok )) || die "Die Paketinstallation ist 3x fehlgeschlagen. Internetverbindung pruefen und den Installer neu starten."
+
+genfstab -U /mnt >> /mnt/etc/fstab
+sed -i 's/fmask=0022,dmask=0022/fmask=0077,dmask=0077/' /mnt/etc/fstab
+
+# =============================================================================
+step "ElaOS einrichten (Programme, Sicherheit, Design)"
+# =============================================================================
+info "Kopiere ElaOS-Programme ..."
+for f in steam-session elaos-banner elaos-sysinfo elaos-launch elaos-settings elaos-helper elaos-shortcuts elaos-diag elaos-gpu; do
+  install -Dm755 "/usr/local/bin/$f" "/mnt/usr/local/bin/$f"
+done
+install -Dm644 /usr/local/lib/elaos/common.sh /mnt/usr/local/lib/elaos/common.sh
+install -Dm644 /usr/local/lib/elaos/gpu.sh    /mnt/usr/local/lib/elaos/gpu.sh
+install -Dm644 "$SHARE/gpu-profiles.conf"     /mnt/usr/local/share/elaos/gpu-profiles.conf
+if [[ -e "$LOCAL_REPO/elaos-local.db" ]]; then
+  info "Kopiere vorgebaute Treiberpakete (damit sich der Grafiktreiber spaeter umstellen laesst) ..."
+  mkdir -p /mnt/var/lib/elaos
+  cp -a "$LOCAL_REPO" /mnt/var/lib/elaos/repo
+fi
+install -Dm644 /usr/share/backgrounds/elaos/moon-wallpaper.png /mnt/usr/share/backgrounds/elaos/moon-wallpaper.png
+install -Dm644 /usr/share/icons/hicolor/scalable/apps/elaos.svg /mnt/usr/share/icons/hicolor/scalable/apps/elaos.svg
+install -Dm644 /usr/share/icons/hicolor/scalable/apps/elaos.svg /mnt/usr/share/pixmaps/elaos.svg
+mkdir -p /mnt/usr/share/plymouth/themes/elaos
+cp -r "$SHARE/plymouth/." /mnt/usr/share/plymouth/themes/elaos/
+install -Dm644 "$SHARE/elaos-update.service" /mnt/etc/systemd/system/elaos-update.service
+install -Dm644 "$SHARE/elaos-update.timer"   /mnt/etc/systemd/system/elaos-update.timer
+
+info "Richte Arbeitsspeicher-Kompression (zram) ein ..."
+install -Dm644 /dev/stdin /mnt/etc/systemd/zram-generator.conf <<'EOF'
+[zram0]
+zram-size = min(ram / 2, 8192)
+compression-algorithm = zstd
+EOF
+
+info "Richte WLAN ein (Energiesparen aus, bekannte Netzwerke uebernehmen) ..."
+install -Dm644 /dev/stdin /mnt/etc/NetworkManager/conf.d/20-elaos-wifi.conf <<'EOF'
+[connection]
+wifi.powersave = 2
+EOF
+if compgen -G "/etc/NetworkManager/system-connections/*" >/dev/null; then
+  install -d -m 700 /mnt/etc/NetworkManager/system-connections
+  cp -a /etc/NetworkManager/system-connections/. /mnt/etc/NetworkManager/system-connections/
+  info "WLAN-Verbindungen aus dem Live-System uebernommen."
+fi
+
+info "Richte Sicherheit ein (Firewall, Kernel-Haertung, sudo) ..."
+install -Dm644 /dev/stdin /mnt/etc/nftables.conf <<'EOF'
+#!/usr/bin/nft -f
+# ElaOS-Firewall: alles Eingehende ist gesperrt, ausser Antworten auf eigene Verbindungen.
+flush ruleset
+
+table inet elaos {
+  chain input {
+    type filter hook input priority 0; policy drop;
+    ct state invalid drop
+    ct state established,related accept
+    iif lo accept
+    ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } limit rate 10/second accept
+    ip6 nexthdr icmpv6 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem, echo-request, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+    udp dport 68 accept
+    udp dport 546 accept
+    include "/etc/nftables.d/*.nft"
+  }
+  chain forward {
+    type filter hook forward priority 0; policy drop;
+  }
+  chain output {
+    type filter hook output priority 0; policy accept;
+  }
+}
+EOF
+install -Dm644 /dev/stdin /mnt/etc/nftables.d/00-elaos.nft <<'EOF'
+# Zusaetzliche Regeln (z.B. Steam Remote Play) werden hier als *.nft abgelegt.
+EOF
+install -Dm644 /dev/stdin /mnt/etc/sysctl.d/90-elaos-hardening.conf <<'EOF'
+# ElaOS Kernel-Haertung (Steam/Proton-kompatibel: Benutzer-Namespaces bleiben erlaubt)
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.unprivileged_bpf_disabled = 1
+net.core.bpf_jit_harden = 2
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+EOF
+install -Dm440 /dev/stdin /mnt/etc/sudoers.d/10-wheel <<'EOF'
+%wheel ALL=(ALL:ALL) ALL
+Defaults use_pty
+Defaults timestamp_timeout=5
+EOF
+install -Dm440 /dev/stdin /mnt/etc/sudoers.d/20-elaos-helper <<'EOF'
+# Begrenzter Helfer fuer die grafischen Einstellungen (fuehrt nur feste Aktionen aus)
+%wheel ALL=(root) NOPASSWD: /usr/local/bin/elaos-helper
+%wheel ALL=(root) NOPASSWD: /usr/local/bin/elaos-helper *
+EOF
+
+info "Richte Autologin ein ..."
+install -d /mnt/etc/systemd/system/getty@tty1.service.d
+cat > /mnt/etc/systemd/system/getty@tty1.service.d/autologin.conf <<'EOF'
+[Service]
+ExecStart=
+ExecStart=-/sbin/agetty -o '-p -f -- \\u' --noclear --autologin @USER@ - $TERM
+EOF
+sed -i "s/@USER@/$NEWUSER/" /mnt/etc/systemd/system/getty@tty1.service.d/autologin.conf
+
+# =============================================================================
+step "System konfigurieren (Benutzer, Sprache, Dienste)"
+# =============================================================================
+cat > /mnt/root/elaos-setup.sh <<'SETUP'
+set -euo pipefail
+echo "  - Zeitzone, Sprache, Rechnername"
+ln -sf "/usr/share/zoneinfo/$TZ_NAME" /etc/localtime
+hwclock --systohc || true
+sed -i -e 's/^#\(en_US\.UTF-8 UTF-8\)/\1/' -e "s/^#\(${LOCALE_NAME} UTF-8\)/\1/" /etc/locale.gen
+locale-gen
+echo "LANG=$LOCALE_NAME" > /etc/locale.conf
+echo "KEYMAP=$KEYMAP_NAME" > /etc/vconsole.conf
+echo "$NEWHOST" > /etc/hostname
+sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' /etc/pacman.conf
+grep -q '^\[multilib\]' /etc/pacman.conf || printf '\n[multilib]\nInclude = /etc/pacman.d/mirrorlist\n' >> /etc/pacman.conf
+
+echo "  - Benutzer $NEWUSER, Root-Konto sperren"
+useradd -m -G wheel,video,audio,input,render -s /bin/bash "$NEWUSER"
+passwd -l root >/dev/null
+cat > "/home/$NEWUSER/.bash_profile" <<'EOP'
+[[ -f ~/.bashrc ]] && . ~/.bashrc
+if [[ -z "${DISPLAY:-}" && -z "${WAYLAND_DISPLAY:-}" && "${XDG_VTNR:-}" == "1" ]]; then
+  steam-session
+fi
+EOP
+mkdir -p "/home/$NEWUSER/.config/elaos" "/home/$NEWUSER/.config/gtk-3.0" "/home/$NEWUSER/.config/gtk-4.0"
+cat > "/home/$NEWUSER/.config/elaos/settings.conf" <<EOS
+PRIME=$PRIME_DEFAULT
+KEYBOARD=$KB_LAYOUT
+RENDER_SCALE=100
+APP_ZOOM=100
+FILTER=fsr
+SHARPNESS=5
+FPS_LIMIT=0
+VRR=off
+STEAM_QUICK=off
+EOS
+cat > "/home/$NEWUSER/.config/gtk-3.0/gtk.css" <<'EOC'
+@define-color theme_selected_bg_color #7b3fe4;
+@define-color theme_selected_fg_color #ffffff;
+EOC
+cat > "/home/$NEWUSER/.config/gtk-4.0/gtk.css" <<'EOC'
+@define-color accent_bg_color #7b3fe4;
+@define-color accent_color #b48cff;
+EOC
+chown -R "$NEWUSER:$NEWUSER" "/home/$NEWUSER/.bash_profile" "/home/$NEWUSER/.config"
+
+cat > /etc/os-release <<'EOR'
+NAME="ElaOS"
+PRETTY_NAME="ElaOS"
+ID=arch
+BUILD_ID=rolling
+ANSI_COLOR="38;2;180;140;255"
+EOR
+
+echo "  - Grafiktreiber-Profil festhalten ($GPU_PROFILE)"
+elaos-gpu finalize "$GPU_PROFILE"
+
+echo "  - Boot-Bild (Plymouth) und Start-Abbild"
+mkdir -p /etc/plymouth
+printf '[Daemon]\nTheme=elaos\nShowDelay=0\n' > /etc/plymouth/plymouthd.conf
+sed -i 's/^HOOKS=(base udev /HOOKS=(base udev plymouth /' /etc/mkinitcpio.conf
+mkinitcpio -P
+
+echo "  - Dienste aktivieren"
+for u in NetworkManager.service systemd-timesyncd.service bluetooth.service nftables.service \
+         power-profiles-daemon.service elaos-update.timer fstrim.timer systemd-boot-update.service; do
+  systemctl enable "$u" >/dev/null 2>&1 || echo "    Hinweis: $u konnte nicht aktiviert werden"
+done
+
+echo "  - Bootloader installieren"
+bootctl install
+SETUP
+
+arch-chroot /mnt env \
+  NEWHOST="$NEWHOST" NEWUSER="$NEWUSER" TZ_NAME="$TZ_NAME" \
+  LOCALE_NAME="$LOCALE_NAME" KEYMAP_NAME="$KEYMAP_NAME" PRIME_DEFAULT="$PRIME_DEFAULT" \
+  KB_LAYOUT="$KB_LAYOUT" GPU_PROFILE="$GPU_PROFILE" \
+  bash /root/elaos-setup.sh
+rm -f /mnt/root/elaos-setup.sh
+printf '%s:%s\n' "$NEWUSER" "$PW1" | arch-chroot /mnt chpasswd
+
+# =============================================================================
+step "Bootloader-Eintraege und Abschluss"
+# =============================================================================
+ROOT_UUID=$(blkid -s UUID -o value "$ROOT")
+cat > /mnt/boot/loader/loader.conf <<EOF
+default elaos.conf
+timeout 1
+console-mode max
+editor no
+EOF
+mkdir -p /mnt/boot/loader/entries
+cat > /mnt/boot/loader/entries/elaos.conf <<EOF
+title   ElaOS
+linux   /vmlinuz-linux
+$INITRD_UCODE
+initrd  /initramfs-linux.img
+options root=UUID=$ROOT_UUID rw $KERNEL_OPTS
+EOF
+cat > /mnt/boot/loader/entries/elaos-fallback.conf <<EOF
+title   ElaOS (Fallback)
+linux   /vmlinuz-linux
+$INITRD_UCODE
+initrd  /initramfs-linux-fallback.img
+options root=UUID=$ROOT_UUID rw
+EOF
+[[ -f /mnt/boot/vmlinuz-linux && -f /mnt/boot/initramfs-linux.img ]] || die "Kernel oder Initramfs fehlt in /boot - die Installation ist unvollstaendig."
+info "Bootloader-Eintraege geschrieben."
+
+cp "$LOG" /mnt/var/log/elaos-install.log 2>/dev/null || true
+sync
+umount -R /mnt
+
+say "Fertig! ElaOS ist installiert."
+cat <<EOF
+
+    Naechste Schritte:
+      1. USB-Stick abziehen.
+      2. Der Rechner startet neu und landet direkt in Steam.
+      3. Beim ersten Start: bei Steam anmelden. Danach startet Steam einmal kurz neu,
+         dann erscheinen 'Dateien', 'App-Store' und 'ElaOS Einstellungen' in deiner Bibliothek.
+      4. Der erste Start laedt Steam (ca. 500 MB). Das passiert nur einmal.
+
+    Probleme? Foto vom Bildschirm machen oder in den Einstellungen 'Hilfe und Diagnose' waehlen.
+EOF
+read -rp "    Jetzt neu starten? [J/n] " a
+[[ "${a,,}" == n* ]] || systemctl reboot

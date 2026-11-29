@@ -1,0 +1,383 @@
+#!/usr/bin/env bash
+# ElaOS Einstellungen (grafisch, mit yad).
+# Start: in Steams Bibliothek ("ElaOS Einstellungen") oder per 'elaos-launch settings'.
+# Alle Fenster erscheinen nacheinander (nie zwei gleichzeitig), damit gamescope sie sauber anzeigt.
+# shellcheck disable=SC1091
+. /usr/local/lib/elaos/common.sh
+# shellcheck disable=SC1091
+. /usr/local/lib/elaos/gpu.sh
+export GTK_THEME=Adwaita:dark
+
+TITLE="ElaOS Einstellungen"
+Y=(yad --center --title="$TITLE" --window-icon=preferences-system --borders=16)
+
+# ---------------------------------------------------------------- Hilfsfunktionen
+esc()  { sed -e 's/&/\&amp;/g' -e 's/</\&lt;/g' -e 's/>/\&gt;/g'; }
+msg()  { "${Y[@]}" --width=600 --text="$1" --button="OK:0" >/dev/null; return 0; }
+confirm() { "${Y[@]}" --width=600 --text="$1" --button="Nein:1" --button="Ja:0" >/dev/null; }
+textview() { "${Y[@]}" --text-info --width=1000 --height=720 --fontname="Monospace 11" --button="Schließen:0" >/dev/null; return 0; }
+
+# cb_list AKTUELL WERT1 WERT2 ... -> "^AKTUELL!WERT2!..." (Auswahlliste mit Vorauswahl)
+cb_list() {
+  local cur=$1 s="" i
+  shift
+  for i in "$@"; do
+    if [[ "$i" == "$cur" ]]; then s+="^$i!"; else s+="$i!"; fi
+  done
+  printf '%s' "${s%!}"
+}
+
+restart_steam() {
+  if confirm "Steam jetzt neu starten, damit die Änderung wirksam wird?"; then
+    touch "$ELAOS_CONF/restart"
+    steam -shutdown >/dev/null 2>&1 || true
+  fi
+  return 0
+}
+
+# ---------------------------------------------------------------- Anzeige und Skalierung
+dlg_display() {
+  local nat W H cur app filt sharp fps vrr vchk out rc sc ap fl sh fp vr rw rh
+  nat=$(native_res); W=${nat%x*}; H=${nat#*x}
+  cur=$(conf_get RENDER_SCALE 100); app=$(conf_get APP_ZOOM 100)
+  filt=$(conf_get FILTER fsr); sharp=$(conf_get SHARPNESS 5)
+  fps=$(conf_get FPS_LIMIT 0); vrr=$(conf_get VRR off)
+  if [[ "$vrr" == "on" ]]; then vchk=TRUE; else vchk=FALSE; fi
+
+  out=$("${Y[@]}" --form --width=820 --separator='|' \
+    --text="<big><b>Anzeige und Skalierung</b></big>\n\nBildschirm: <b>${W} × ${H}</b>\n\n<b>Render-Skalierung:</b> 100 % = native Auflösung. Kleinere Werte rendern Steam und Spiele in niedrigerer Auflösung und skalieren hoch: die Oberfläche wirkt größer und es wird weniger Leistung gebraucht. Größere Werte sind schärfer, die Oberfläche wirkt kleiner.\n<b>Programm-Zoom:</b> Größe von Dateien, App-Store und diesen Einstellungen." \
+    --field="Render-Skalierung (%)":SCL "$cur!40..150!1" \
+    --field="Programm-Zoom (%)":SCL "$app!75..200!5" \
+    --field="Upscaling-Filter":CB "$(cb_list "$filt" fsr linear nearest nis pixel)" \
+    --field="Schärfe (0 = sehr scharf, 20 = weich)":SCL "$sharp!0..20!1" \
+    --field="FPS-Limit (0 = aus)":CB "$(cb_list "$fps" 0 30 40 45 60 90)" \
+    --field="Adaptive Sync (VRR), falls unterstützt":CHK "$vchk" \
+    --button="Abbrechen:1" --button="Standard:2" --button="Speichern:0")
+  rc=$?
+
+  if (( rc == 2 )); then
+    conf_reset_display; conf_set APP_ZOOM 100
+    msg "Alle Anzeige-Einstellungen wurden auf Standard zurückgesetzt."
+    restart_steam
+    return 0
+  fi
+  (( rc == 0 )) || return 0
+
+  IFS='|' read -r sc ap fl sh fp vr _ <<<"$out"
+  sc=${sc%%.*}; ap=${ap%%.*}; sh=${sh%%.*}; fp=${fp%% *}
+  if ! [[ "$sc" =~ ^[0-9]+$ && "$ap" =~ ^[0-9]+$ && "$sh" =~ ^[0-9]+$ && "$fp" =~ ^[0-9]+$ ]]; then
+    msg "Ungültige Eingabe - nichts gespeichert."
+    return 0
+  fi
+  case "$fl" in fsr|linear|nearest|nis|pixel) ;; *) fl=fsr ;; esac
+  conf_set RENDER_SCALE "$sc"; conf_set APP_ZOOM "$ap"; conf_set FILTER "$fl"
+  conf_set SHARPNESS "$sh"; conf_set FPS_LIMIT "$fp"
+  if [[ "$vr" == "TRUE" ]]; then conf_set VRR on; else conf_set VRR off; fi
+  rw=$(( W * sc / 100 / 2 * 2 )); rh=$(( H * sc / 100 / 2 * 2 ))
+  msg "Gespeichert.\n\nSteam rendert mit <b>${rw} × ${rh}</b> und skaliert auf <b>${W} × ${H}</b> (Filter: $fl).\n\nStartet Steam mit diesen Werten dreimal nicht, setzt ElaOS sie automatisch zurück."
+  restart_steam
+}
+
+# ---------------------------------------------------------------- Netzwerk
+dlg_network() {
+  local sel st
+  while true; do
+    st=$(nmcli -t -f ACTIVE,SSID,SIGNAL dev wifi 2>/dev/null | awk -F: '$1=="yes"{printf "%s (%s%%)", $2, $3; exit}')
+    if [[ -z "$st" ]]; then
+      st=$(nmcli -t -f DEVICE,STATE dev 2>/dev/null | awk -F: '$2=="connected"{print $1; exit}')
+    fi
+    sel=$("${Y[@]}" --list --no-headers --width=820 --height=460 --print-column=1 --separator="" \
+      --text="<big><b>Netzwerk und WLAN</b></big>\n\nVerbunden mit: <b>$(printf '%s' "${st:-nicht verbunden}" | esc)</b>" \
+      --column="Aktion" --column="Beschreibung" \
+      "WLAN verbinden und verwalten" "Netzwerke suchen, Passwort eingeben, Verbindungen löschen (Pfeiltasten + Enter)" \
+      "Flugmodus umschalten" "WLAN und Bluetooth aus- bzw. einschalten" \
+      "Verbindungsdetails" "IP-Adresse, DNS, Signalstärke, gefundene Netzwerke" \
+      --button="Zurück:1" --button="Öffnen:0") || return 0
+    case "$sel" in
+      "WLAN verbinden und verwalten") term_run "rfkill unblock all; nmtui" ;;
+      "Flugmodus umschalten")
+        if LC_ALL=C rfkill list wifi 2>/dev/null | grep -q 'Soft blocked: yes'; then rfkill unblock all; else rfkill block all; fi ;;
+      "Verbindungsdetails") { nmcli dev show; echo; nmcli dev wifi list; } 2>&1 | textview ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- Ton / Bluetooth
+dlg_sound()     { pavucontrol; }
+dlg_bluetooth() { rfkill unblock bluetooth 2>/dev/null; blueman-manager; }
+
+# ---------------------------------------------------------------- Energie, Helligkeit, Deckel
+dlg_power() {
+  local prof bri lid bat out rc p b l
+  prof=$(powerprofilesctl get 2>/dev/null || echo balanced)
+  bri=$(brightnessctl -m 2>/dev/null | cut -d, -f4 | tr -d '%')
+  [[ "$bri" =~ ^[0-9]+$ ]] || bri=100
+  lid=suspend
+  grep -qs 'HandleLidSwitch=ignore' /etc/systemd/logind.conf.d/50-elaos-lid.conf && lid=ignore
+  bat=$(cat /sys/class/power_supply/BAT*/capacity 2>/dev/null | head -n1)
+  if [[ -n "$bat" ]]; then bat="${bat} %"; else bat="kein Akku erkannt"; fi
+  out=$("${Y[@]}" --form --width=760 --separator='|' \
+    --text="<big><b>Energie und Helligkeit</b></big>\n\nAkku: <b>${bat}</b>" \
+    --field="Energieprofil":CB "$(cb_list "$prof" power-saver balanced performance)" \
+    --field="Bildschirmhelligkeit (%)":SCL "$bri!1..100!1" \
+    --field="Deckel zuklappen":CB "$(cb_list "$lid" suspend ignore)" \
+    --button="Zurück:1" --button="Speichern:0")
+  rc=$?
+  (( rc == 0 )) || return 0
+  IFS='|' read -r p b l _ <<<"$out"
+  b=${b%%.*}
+  case "$p" in power-saver|balanced|performance) powerprofilesctl set "$p" 2>/dev/null ;; esac
+  [[ "$b" =~ ^[0-9]+$ ]] && brightnessctl set "${b}%" -q 2>/dev/null
+  case "$l" in suspend|ignore) elaos-helper lid "$l" >/dev/null 2>&1 ;; esac
+  msg "Gespeichert.\n\n(suspend = Ruhezustand beim Zuklappen, ignore = läuft weiter. Die Deckel-Einstellung gilt nach einem Neustart.)"
+}
+
+# ---------------------------------------------------------------- Steam und Spiele
+steam_repair() {
+  if confirm "Steam reparieren?\n\nDabei werden Steams Programmdateien (nicht deine Spiele!) neu geladen. Das hilft, wenn Steam beim Start hängt oder ständig Updates lädt.\n\nSteam wird dazu beendet und danach neu gestartet."; then
+    touch "$ELAOS_CONF/repair"
+    steam -shutdown >/dev/null 2>&1 || true
+  fi
+}
+
+install_protonup() {
+  term_run "flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo; flatpak install --user -y flathub net.davidotek.pupgui2"
+  if flatpak info --user net.davidotek.pupgui2 >/dev/null 2>&1; then
+    msg "ProtonUp-Qt ist installiert und startet jetzt. Damit installierst du GE-Proton (bessere Kompatibilität für manche Spiele). Danach in Steam beim Spiel unter Eigenschaften → Kompatibilität auswählen."
+    flatpak run --user net.davidotek.pupgui2
+  else
+    msg "Die Installation hat nicht geklappt. Prüfe die Internetverbindung."
+  fi
+}
+
+dlg_steam() {
+  local q out rc
+  while true; do
+    if [[ "$(conf_get STEAM_QUICK off)" == "on" ]]; then q=TRUE; else q=FALSE; fi
+    out=$("${Y[@]}" --form --width=860 --separator='|' \
+      --text="<big><b>Steam und Spiele</b></big>\n\n<b>Windows-Spiele:</b> Steam Play ist für alle Spiele eingeschaltet (Proton Experimental). Auch Spiele, die nur „für Windows“ gelistet sind, lassen sich installieren. Bei Problemen hilft oft GE-Proton (Knopf unten).\n\n<b>Steam-Updates:</b> Steam liegt dauerhaft in deinem Benutzerordner. Ein Update wird nur geladen, wenn Valve wirklich eine neue Version veröffentlicht, nicht bei jedem Start. Mit dem Schnellstart überspringt ElaOS die Update-Prüfung beim Hochfahren; Steam prüft dann später selbst im Hintergrund.\n\n<b>Reparieren:</b> lädt Steams Programmdateien neu (Spiele bleiben erhalten)." \
+      --field="Steam-Schnellstart (Update-Prüfung nicht beim Start)":CHK "$q" \
+      --button="Zurück:1" --button="Steam reparieren:3" --button="GE-Proton installieren:4" --button="Speichern:0")
+    rc=$?
+    case $rc in
+      0) IFS='|' read -r q _ <<<"$out"
+         if [[ "$q" == "TRUE" ]]; then conf_set STEAM_QUICK on; else conf_set STEAM_QUICK off; fi
+         restart_steam; return 0 ;;
+      3) steam_repair ;;
+      4) install_protonup ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- Grafik (NVIDIA)
+dlg_gpu() {
+  local info chk out rc drv v rec cur curlab prof pf_note
+  local L_AUTO L_OPEN L_LEG L_FREE
+  info=$(elaos-sysinfo --plain 2>/dev/null | sed -n '/^== Grafik ==/,/^== Speicherplatz ==/p' | sed '$d' | esc)
+  rec=$(gpu_recommended_profile)
+  cur=$(cat /etc/elaos/gpu-profile 2>/dev/null || echo free)
+  L_AUTO="Automatisch (empfohlen für diese Hardware: ${rec})"
+  L_OPEN="NVIDIA offen (GTX 16xx / RTX und neuer)"
+  L_LEG="NVIDIA Legacy 580xx (Maxwell / Pascal / Volta)"
+  L_FREE="Freier Treiber (Mesa / nouveau)"
+  case "$cur" in open) curlab="$L_OPEN" ;; legacy) curlab="$L_LEG" ;; *) curlab="$L_FREE" ;; esac
+  if command -v prime-run >/dev/null 2>&1; then
+    if prime_enabled; then chk=TRUE; else chk=FALSE; fi
+    pf_note="CHK"
+  else
+    chk="nicht verfügbar (keine zweite NVIDIA-Grafik)"; pf_note="RO"
+  fi
+
+  while true; do
+    out=$("${Y[@]}" --form --width=940 --separator='|' \
+      --text="<big><b>Grafik</b></big>\n\n<tt>${info}</tt>\n\n<b>Treiberwahl:</b> ElaOS wählt den NVIDIA-Treiber nach der <i>Chip-Familie</i>, nicht nach einer bestimmten Karte, und passt ihn beim nächsten Start an, wenn sich die Grafik-Hardware ändert. Hier kannst du ihn auch von Hand wechseln. Aktiv: <b>${cur}</b>, empfohlen: <b>${rec}</b>.\n\n<b>Zwei Grafikchips (Laptop):</b> Das Bild kommt vom Intel/AMD-Chip, Steam-Spiele können auf der NVIDIA-Karte rechnen. Startet Steam damit nicht, schaltet ElaOS nach drei Fehlversuchen selbst zurück." \
+      --field="NVIDIA-Treiber":CB "$(cb_list "$curlab" "$L_AUTO" "$L_OPEN" "$L_LEG" "$L_FREE")" \
+      --field="Spiele auf der NVIDIA-Karte ausführen":"$pf_note" "$chk" \
+      --button="Zurück:1" --button="Treiber anwenden:3" --button="Speichern:0")
+    rc=$?
+    IFS='|' read -r drv v _ <<<"$out"
+    case $rc in
+      0)
+        if command -v prime-run >/dev/null 2>&1; then
+          if [[ "$v" == "TRUE" ]]; then conf_set PRIME on; else conf_set PRIME off; fi
+          restart_steam
+        fi
+        return 0 ;;
+      3)
+        case "$drv" in
+          Automatisch*)  prof=auto ;;
+          "NVIDIA offen"*)   prof=open ;;
+          "NVIDIA Legacy"*)  prof=legacy ;;
+          *)             prof=free ;;
+        esac
+        if confirm "Grafiktreiber auf <b>${prof}</b> umstellen?\n\nDas lädt/entfernt Pakete (1-5 Minuten, Internet nötig, außer beim Legacy-Treiber) und braucht danach einen Neustart."; then
+          term_run "elaos-helper gpu apply $prof"
+          if confirm "Jetzt neu starten, damit der neue Treiber aktiv wird?"; then systemctl reboot; fi
+          return 0
+        fi ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- Sicherheit
+dlg_security() {
+  local rp au rpc auc out rc a b
+  while true; do
+    if [[ -e /etc/nftables.d/10-remoteplay.nft ]]; then rpc=TRUE; else rpc=FALSE; fi
+    if systemctl is-enabled -q elaos-update.timer 2>/dev/null; then auc=TRUE; else auc=FALSE; fi
+    out=$("${Y[@]}" --form --width=860 --separator='|' \
+      --text="<big><b>Sicherheit</b></big>\n\nElaOS ist so eingestellt, dass niemand von außen auf das Gerät zugreifen kann:\n • Die <b>Firewall</b> blockiert alle eingehenden Verbindungen\n • Es läuft <b>kein</b> SSH- oder anderer Fernzugriff\n • Das <b>Root-Konto ist gesperrt</b>, Administrator-Aktionen brauchen dein Passwort\n • <b>Automatische Updates</b> schließen Sicherheitslücken\n • Der Kernel ist gehärtet\n\nEin starkes Passwort ist wichtig. Gegen jemanden, der das Gerät in die Hände bekommt, schützt das nicht (dafür bräuchte man Festplattenverschlüsselung)." \
+      --field="Steam Remote Play / Streaming im Heimnetz erlauben":CHK "$rpc" \
+      --field="Automatische Updates":CHK "$auc" \
+      --button="Zurück:1" --button="Sicherheitscheck:3" --button="Offene Ports:4" --button="Passwort ändern:5" --button="Speichern:0")
+    rc=$?
+    case $rc in
+      0) IFS='|' read -r a b _ <<<"$out"
+         if [[ "$a" == "TRUE" ]]; then elaos-helper remoteplay on >/dev/null 2>&1; else elaos-helper remoteplay off >/dev/null 2>&1; fi
+         if [[ "$b" == "TRUE" ]]; then elaos-helper autoupdate on >/dev/null 2>&1; else elaos-helper autoupdate off >/dev/null 2>&1; fi
+         msg "Gespeichert." ;;
+      3) elaos-helper audit 2>&1 | textview ;;
+      4) { echo "Lauschende Netzwerk-Ports (die Firewall blockt Zugriffe von außen):"; echo; ss -tulpn 2>/dev/null; } | textview ;;
+      5) term_run "passwd" ;;
+      *) return 0 ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- Updates
+dlg_updates() {
+  local sel last run inst note
+  while true; do
+    last=$(grep -a 'starting full system upgrade' /var/log/pacman.log 2>/dev/null | tail -n1 | sed 's/^\[\([^]]*\)\].*/\1/')
+    run=$(uname -r); inst=$(pacman -Q linux 2>/dev/null | awk '{print $2}')
+    note=""
+    if [[ -n "$inst" && "${run//-/.}" != *"${inst//-/.}"* ]]; then note="\n<b>Ein neuer Kernel ist installiert – bitte neu starten.</b>"; fi
+    sel=$("${Y[@]}" --list --no-headers --width=820 --height=460 --print-column=1 --separator="" \
+      --text="<big><b>Updates</b></big>\n\nLetztes System-Update: <b>${last:-unbekannt}</b>\nAutomatische Updates: <b>$(systemctl is-enabled -q elaos-update.timer 2>/dev/null && echo an || echo aus)</b>${note}\n\nSteam aktualisiert sich selbst. Das System (Treiber, Mesa, gamescope, Kernel) wird im Hintergrund aktualisiert." \
+      --column="Aktion" --column="Beschreibung" \
+      "System jetzt aktualisieren" "pacman -Syu (Fortschritt im Terminalfenster)" \
+      "Apps aktualisieren" "Flatpak-Apps aus dem App-Store" \
+      --button="Zurück:1" --button="Öffnen:0") || return 0
+    case "$sel" in
+      "System jetzt aktualisieren") term_run "elaos-helper update" ;;
+      "Apps aktualisieren") term_run "flatpak update --user -y" ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- System, Sprache, Zeit
+dlg_system() {
+  local tz kb out rc t k
+  tz=$(readlink -f /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||')
+  [[ -n "$tz" ]] || tz=Europe/Berlin
+  kb=$(keyboard_layout)
+  out=$("${Y[@]}" --form --width=760 --separator='|' \
+    --text="<big><b>System, Zeit und Tastatur</b></big>\n\nDas Tastaturlayout gilt für Steam und alle Programme (nach einem Steam-Neustart)." \
+    --field="Zeitzone":CBE "$(cb_list "$tz" Europe/Berlin Europe/Vienna Europe/Zurich Europe/London Europe/Paris Europe/Madrid Europe/Rome Europe/Istanbul America/New_York UTC)" \
+    --field="Tastaturlayout":CB "$(cb_list "$kb" de us gb fr es it pl tr ru nl se ch at)" \
+    --button="Zurück:1" --button="Systeminformationen:3" --button="Speichern:0")
+  rc=$?
+  if (( rc == 3 )); then elaos-sysinfo --plain 2>&1 | textview; return 0; fi
+  (( rc == 0 )) || return 0
+  IFS='|' read -r t k _ <<<"$out"
+  [[ -n "$t" ]] && elaos-helper timezone "$t" >/dev/null 2>&1
+  [[ "$k" =~ ^[a-z]{2}$ ]] && conf_set KEYBOARD "$k"
+  msg "Gespeichert. Das Tastaturlayout gilt nach einem Steam-Neustart."
+  restart_steam
+}
+
+# ---------------------------------------------------------------- Speicher
+dlg_storage() {
+  local sel
+  while true; do
+    sel=$("${Y[@]}" --list --no-headers --width=820 --height=420 --print-column=1 --separator="" \
+      --text="<big><b>Laufwerke und Speicher</b></big>" \
+      --column="Aktion" --column="Beschreibung" \
+      "Speicherplatz anzeigen" "Belegung aller Laufwerke" \
+      "Dateimanager öffnen" "Ordner, USB-Sticks, Netzlaufwerke" \
+      --button="Zurück:1" --button="Öffnen:0") || return 0
+    case "$sel" in
+      "Speicherplatz anzeigen") { df -h -x tmpfs -x devtmpfs; echo; lsblk -f; } 2>&1 | textview ;;
+      "Dateimanager öffnen") thunar ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- Hilfe und Diagnose
+dlg_help() {
+  local sel
+  while true; do
+    sel=$("${Y[@]}" --list --no-headers --width=860 --height=460 --print-column=1 --separator="" \
+      --text="<big><b>Hilfe und Diagnose</b></big>\n\nProbleme? Erstelle einen Diagnose-Bericht (wird auch auf einen eingesteckten USB-Stick kopiert). Screenshots in Steam: Steam-Taste + R1 oder F12; sie liegen in Steam unter „Medien“." \
+      --column="Aktion" --column="Beschreibung" \
+      "Diagnose-Bericht erstellen" "Sammelt Hardware, Treiber und Logs in einer Textdatei" \
+      "Installationsprotokoll anzeigen" "Was beim Installieren passiert ist" \
+      --button="Zurück:1" --button="Öffnen:0") || return 0
+    case "$sel" in
+      "Diagnose-Bericht erstellen") term_run "elaos-diag" ;;
+      "Installationsprotokoll anzeigen") { tail -n 400 /var/log/elaos-install.log 2>&1 | sed 's/\x1b\[[0-9;?]*[a-zA-Z]//g'; } | textview ;;
+    esac
+  done
+}
+
+# ---------------------------------------------------------------- Beenden / Neustart
+dlg_session() {
+  local sel
+  sel=$("${Y[@]}" --list --no-headers --width=700 --height=420 --print-column=1 --separator="" \
+    --text="<big><b>Neustart und Ausschalten</b></big>" \
+    --column="Aktion" --column="Beschreibung" \
+    "Steam neu starten" "Steam wird beendet und startet neu" \
+    "Neu starten" "Computer neu starten" \
+    "Ausschalten" "Computer herunterfahren" \
+    "Zum Textmenü" "Steam beenden und das ElaOS-Menü anzeigen" \
+    --button="Zurück:1" --button="Ausführen:0") || return 0
+  case "$sel" in
+    "Steam neu starten") touch "$ELAOS_CONF/restart"; steam -shutdown >/dev/null 2>&1 ;;
+    "Neu starten") systemctl reboot ;;
+    "Ausschalten") systemctl poweroff ;;
+    "Zum Textmenü") steam -shutdown >/dev/null 2>&1 ;;
+  esac
+}
+
+# ---------------------------------------------------------------- Hauptmenü
+main() {
+  local sel
+  while true; do
+    sel=$("${Y[@]}" --list --no-headers --width=980 --height=740 --print-column=2 --separator="" \
+      --text="<big><b>ElaOS</b></big>   Einstellungen" \
+      --column=":IMG" --column="Bereich" --column="Beschreibung" \
+      video-display      "Anzeige und Skalierung"    "Bildgröße genau einstellen, Zoom, Schärfefilter, FPS-Limit, Adaptive Sync" \
+      network-wireless   "Netzwerk und WLAN"         "Verbinden, Flugmodus, Details" \
+      bluetooth          "Bluetooth"                 "Controller, Kopfhörer, Tastaturen koppeln" \
+      audio-volume-high  "Ton"                       "Lautstärke, Ausgabe- und Eingabegeräte" \
+      battery            "Energie und Helligkeit"    "Energieprofil, Bildschirmhelligkeit, Deckel zuklappen" \
+      applications-games "Steam und Spiele"          "Windows-Spiele (Proton), Update-Verhalten, Reparatur, GE-Proton" \
+      video-card         "Grafik"                    "Grafikchips, Treiber, NVIDIA-Karte für Spiele" \
+      security-high      "Sicherheit"                "Firewall, Sicherheitscheck, Passwort, offene Ports, Streaming-Freigabe" \
+      system-software-update "Updates"               "System- und App-Updates, Kernel-Hinweis" \
+      preferences-system "System, Zeit und Tastatur" "Zeitzone, Tastaturlayout, Systeminformationen" \
+      drive-harddisk     "Laufwerke und Speicher"    "Belegung, Dateimanager" \
+      help-browser       "Hilfe und Diagnose"        "Diagnose-Bericht, Installationsprotokoll, Screenshots" \
+      system-shutdown    "Neustart und Ausschalten"  "Steam neu starten, Computer neu starten oder ausschalten" \
+      --button="Schließen:1" --button="Öffnen:0") || return 0
+    case "$sel" in
+      "Anzeige und Skalierung")    dlg_display ;;
+      "Netzwerk und WLAN")         dlg_network ;;
+      "Bluetooth")                 dlg_bluetooth ;;
+      "Ton")                       dlg_sound ;;
+      "Energie und Helligkeit")    dlg_power ;;
+      "Steam und Spiele")          dlg_steam ;;
+      "Grafik")                    dlg_gpu ;;
+      "Sicherheit")                dlg_security ;;
+      "Updates")                   dlg_updates ;;
+      "System, Zeit und Tastatur") dlg_system ;;
+      "Laufwerke und Speicher")    dlg_storage ;;
+      "Hilfe und Diagnose")        dlg_help ;;
+      "Neustart und Ausschalten")  dlg_session ;;
+    esac
+  done
+}
+
+main

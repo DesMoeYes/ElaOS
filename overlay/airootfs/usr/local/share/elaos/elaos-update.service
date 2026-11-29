@@ -1,0 +1,10 @@
+[Unit]
+Description=ElaOS Systemupdate (pacman -Syu)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/pacman -Syu --noconfirm
+Nice=10
+IOSchedulingClass=idle

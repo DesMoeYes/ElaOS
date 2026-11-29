@@ -1,0 +1,131 @@
+#!/usr/bin/env bash
+# ElaOS Grafiktreiber-Verwaltung. Haengt nicht an einer bestimmten Karte: das Profil richtet sich nach
+# der Chip-Familie (siehe /usr/local/share/elaos/gpu-profiles.conf) und folgt der Hardware.
+#
+#   elaos-gpu detect              erkannte Grafikchips + empfohlenes Profil
+#   elaos-gpu status              aktives und empfohlenes Profil
+#   elaos-gpu check               Exit 1, wenn sich die Grafik-Hardware geaendert hat und ein anderes Profil passt
+#   elaos-gpu apply PROFIL        auto|open|legacy|free: Treiber umstellen (root, ueber elaos-helper)
+#   elaos-gpu finalize PROFIL     (Installer) Konfiguration schreiben, Pakete sind schon installiert
+set -uo pipefail
+
+# shellcheck disable=SC1091
+. /usr/local/lib/elaos/gpu.sh
+
+STATE_DIR=/etc/elaos
+MODPROBE_FILE=/etc/modprobe.d/elaos-nvidia.conf
+ALL_DRIVER_PKGS="nvidia-open nvidia-utils lib32-nvidia-utils nvidia-580xx-dkms nvidia-580xx-utils lib32-nvidia-580xx-utils nvidia-prime"
+
+cur_profile() { cat "$STATE_DIR/gpu-profile" 2>/dev/null || echo free; }
+
+# Schreibt modprobe-Konfiguration und Zustand. Das Booteintrag bleibt hardware-unabhaengig:
+# nouveau wird nur gesperrt, wenn das NVIDIA-Modul wirklich vorhanden ist.
+write_config() {   # write_config PROFIL
+  local p=$1 opts
+  [[ "$p" == "none" ]] && p=free
+  mkdir -p "$STATE_DIR" /etc/modprobe.d
+  if [[ "$p" != "free" ]]; then
+    if gpu_nvidia_module_exists; then
+      opts=$(gpu_profile_field "$p" opts)
+      printf 'blacklist nouveau\noptions nvidia_drm modeset=1 %s\n' "$opts" > "$MODPROBE_FILE"
+    else
+      echo "Hinweis: Das NVIDIA-Kernelmodul wurde nicht gebaut - ich bleibe beim freien Treiber (nouveau)." >&2
+      p=free
+      rm -f "$MODPROBE_FILE"
+    fi
+  else
+    rm -f "$MODPROBE_FILE"
+  fi
+  echo "$p" > "$STATE_DIR/gpu-profile"
+  gpu_signature > "$STATE_DIR/gpu-signature"
+}
+
+cmd="${1:-status}"
+arg="${2:-}"
+
+case "$cmd" in
+  detect)
+    echo "Erkannte Grafikchips:"
+    gpu_lspci | sed 's/^/  /'
+    echo "Empfohlenes NVIDIA-Profil: $(gpu_recommended_profile)" ;;
+
+  status)
+    echo "Erkannte Grafikchips:"
+    gpu_lspci | sed 's/^[^ ]* /  /'
+    echo
+    echo "Empfohlenes NVIDIA-Profil: $(gpu_recommended_profile)"
+    echo "Aktives NVIDIA-Profil:     $(cur_profile)"
+    if lsmod 2>/dev/null | grep -q '^nvidia '; then echo "NVIDIA-Modul:              geladen"; else echo "NVIDIA-Modul:              nicht geladen"; fi
+    if lsmod 2>/dev/null | grep -q '^nouveau '; then echo "nouveau:                   geladen"; fi ;;
+
+  check)
+    sig_now=$(gpu_signature)
+    sig_old=$(cat "$STATE_DIR/gpu-signature" 2>/dev/null || true)
+    [[ -n "$sig_old" ]] || exit 0
+    [[ "$sig_now" != "$sig_old" ]] || exit 0
+    rec=$(gpu_recommended_profile)
+    [[ "$rec" == "none" ]] && rec=free
+    cur=$(cur_profile)
+    [[ "$rec" != "$cur" ]] || exit 0
+    echo "Die Grafik-Hardware hat sich geaendert."
+    echo "  Aktiver Treiber:   $cur"
+    echo "  Empfohlener Treiber: $rec"
+    exit 1 ;;
+
+  finalize)
+    [[ $EUID -eq 0 ]] || { echo "Nur als root." >&2; exit 1; }
+    write_config "${arg:-free}" ;;
+
+  apply)
+    if [[ $EUID -ne 0 ]]; then exec sudo /usr/local/bin/elaos-helper gpu apply "$arg"; fi
+    want="$arg"
+    rec=$(gpu_recommended_profile)
+    if [[ "$want" == "auto" ]]; then
+      want="$rec"
+      [[ "$want" == "none" ]] && want=free
+    fi
+    case "$want" in open|legacy|free) ;; *) echo "Unbekanntes Profil: $want (auto|open|legacy|free)" >&2; exit 2 ;; esac
+
+    echo "==> Stelle den Grafiktreiber auf '$want' um"
+    tmpconf=$(mktemp)
+    cp /etc/pacman.conf "$tmpconf"
+    sed -i '/^#\[multilib\]/,/^#Include/ s/^#//' "$tmpconf"
+    repo=$(gpu_local_repo || true)
+    if [[ -n "$repo" ]]; then
+      printf '\n[elaos-local]\nSigLevel = Optional TrustAll\nServer = file://%s\n' "$repo" >> "$tmpconf"
+    fi
+    if [[ "$(gpu_profile_field "$want" repo)" == "local" && -z "$repo" ]]; then
+      echo "Fuer dieses Profil fehlt das vorgebaute Treiber-Repository (nur auf der ElaOS-ISO enthalten)." >&2
+      rm -f "$tmpconf"; exit 3
+    fi
+
+    pkgs=$(gpu_profile_field "$want" pkgs)
+    if [[ "$want" != "free" ]] && (( $(gpu_count) > 1 )); then pkgs+=" nvidia-prime"; fi
+
+    # alte Treiberpakete entfernen, die das neue Profil nicht braucht
+    drop=()
+    for pk in $ALL_DRIVER_PKGS; do
+      if pacman -Q "$pk" >/dev/null 2>&1 && [[ " $pkgs " != *" $pk "* ]]; then drop+=("$pk"); fi
+    done
+    if (( ${#drop[@]} )); then
+      echo "==> Entferne: ${drop[*]}"
+      pacman -Rdd --noconfirm "${drop[@]}" || { rm -f "$tmpconf"; exit 1; }
+    fi
+
+    if [[ -n "${pkgs// /}" ]]; then
+      echo "==> Installiere: $pkgs"
+      # shellcheck disable=SC2086
+      pacman --config "$tmpconf" -Syu --noconfirm --needed $pkgs || { echo "Installation fehlgeschlagen." >&2; rm -f "$tmpconf"; exit 1; }
+    fi
+    rm -f "$tmpconf"
+
+    write_config "$want"
+    echo "==> Baue das Start-Abbild neu"
+    mkinitcpio -P
+    echo
+    echo "Fertig. Aktives Profil: $(cur_profile). Bitte den Computer neu starten." ;;
+
+  *)
+    echo "Aufruf: elaos-gpu detect|status|check|apply <auto|open|legacy|free>" >&2
+    exit 2 ;;
+esac

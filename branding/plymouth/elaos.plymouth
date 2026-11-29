@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=ElaOS Mond
+Description=Pulsierender Mond auf Nachthimmel
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/elaos
+ScriptFile=/usr/share/plymouth/themes/elaos/elaos.script
